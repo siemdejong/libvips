@@ -2,7 +2,7 @@
 
 ## Overview
 
-libvips now supports writing OME-Zarr (Open Microscopy Environment - Next Generation File Format) v0.5 compatible Zarr arrays. This allows microscopy images to be stored in a format that is widely supported by the bioimaging community.
+libvips writes OME-Zarr (Open Microscopy Environment - Next Generation File Format) v0.6 compatible Zarr arrays. This allows microscopy images to be stored in a format that is widely supported by the bioimaging community.
 
 ## Quick Start
 
@@ -46,23 +46,32 @@ output.zarr/
 **3-band RGB image:**
 ```json
 {
-  "ome": {
-    "version": "0.5",
-    "multiscales": [{
-      "name": "libvips-zarr",
-      "axes": [
-        {"name": "c", "type": "channel"},
-        {"name": "y", "type": "space", "unit": "micrometer"},
-        {"name": "x", "type": "space", "unit": "micrometer"}
-      ],
-      "datasets": [{
-        "path": "0",
-        "coordinateTransformations": [{
-          "type": "scale",
-          "scale": [1.0, 1.0, 1.0]
+  "zarr_format": 3,
+  "node_type": "group",
+  "attributes": {
+    "ome": {
+      "version": "0.6",
+      "multiscales": [{
+        "name": "libvips-zarr",
+        "coordinateSystems": [{
+          "name": "intrinsic",
+          "axes": [
+            {"name": "c", "type": "channel"},
+            {"name": "y", "type": "space", "unit": "micrometer"},
+            {"name": "x", "type": "space", "unit": "micrometer"}
+          ]
+        }],
+        "datasets": [{
+          "path": "0",
+          "coordinateTransformations": [{
+            "type": "scale",
+            "scale": [1.0, 1.0, 1.0],
+            "input": {"path": "0"},
+            "output": {"name": "intrinsic"}
+          }]
         }]
       }]
-    }]
+    }
   }
 }
 ```
@@ -70,26 +79,27 @@ output.zarr/
 **1-band grayscale image:**
 ```json
 {
-  "axes": [
-    {"name": "y", "type": "space", "unit": "micrometer"},
-    {"name": "x", "type": "space", "unit": "micrometer"}
-  ],
-  "datasets": [{
-    "coordinateTransformations": [{
-      "type": "scale",
-      "scale": [1.0, 1.0]
-    }]
+  "coordinateSystems": [{
+    "name": "intrinsic",
+    "axes": [
+      {"name": "y", "type": "space", "unit": "micrometer"},
+      {"name": "x", "type": "space", "unit": "micrometer"}
+    ]
   }]
 }
 ```
+
+The grayscale example shows the `coordinateSystems` value inside the same
+`multiscales` object; its dataset transformation has a two-value scale and
+references array path `0` as its input and `intrinsic` as its output.
 
 ## Key Features
 
 1. **Automatic axis detection**: Channel axis only added for multi-band images
 2. **Zarr v3 compliant**: Uses latest Zarr specification
-3. **OME-Zarr v0.5**: Compatible with latest spec version
+3. **OME-Zarr v0.6**: Compatible with the current NGFF specification
 4. **Physical units**: Spatial axes use micrometers by default
-5. **Single resolution**: Currently supports one resolution level
+5. **Multiscales**: Supports a single resolution or a generated image pyramid
 
 ## Use Cases
 
@@ -141,7 +151,7 @@ napari output.zarr
 
 ### Rust Module
 - `src/ome_zarr.rs`: Metadata generation
-- Implements OME-Zarr v0.5 specification
+- Implements OME-Zarr v0.6 specification
 - JSON generation using serde_json
 - Automatic axis ordering (time > channel > space)
 
@@ -152,24 +162,20 @@ napari output.zarr
 
 ## Limitations
 
-- Single resolution (no pyramids yet)
 - No label images support
 - No plate/well metadata
 - Physical pixel size defaults to 1.0 micrometer
-- No time axis support
 
 ## Future Enhancements
 
-- Multi-resolution pyramids
 - Custom physical pixel sizes
-- Time-series support (5D arrays)
 - Label images for segmentation
 - HCS (High-Content Screening) plate metadata
 - OME-XML preservation
 
 ## References
 
-- [OME-Zarr Specification](https://ngff.openmicroscopy.org/0.5/)
+- [OME-Zarr Specification](https://ngff.openmicroscopy.org/specifications/0.6/)
 - [Zarr v3 Specification](https://zarr-specs.readthedocs.io/en/latest/v3/core/v3.0.html)
 - [OME-Zarr GitHub](https://github.com/ome/ome-zarr-py)
 - [NGFF Tools](https://ngff.openmicroscopy.org/tools/)

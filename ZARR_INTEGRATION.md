@@ -45,8 +45,8 @@ libvips now supports saving images in Zarr v3 format through a new `zarrsave` op
 - Optimization: chunks containing only fill values are not written
 
 ### OME-Zarr Support
-- Optional OME-Zarr (Open Microscopy Environment - Next Generation File Format) v0.5 compatible output
-- Proper `multiscales` metadata with `axes`, `datasets`, and `coordinateTransformations`
+- Optional OME-Zarr (Open Microscopy Environment - Next Generation File Format) v0.6 compatible output
+- Proper `multiscales` metadata with `coordinateSystems`, datasets, and coordinate transformations
 - Automatic axis detection (channel, spatial y/x)
 - Array stored in subdirectory (`0/`) per OME-Zarr specification
 - Physical units (micrometers) for spatial axes
@@ -99,13 +99,17 @@ cat output.zarr/zarr.json | grep -A 30 '"ome"'
 ## Implementation Details
 
 ### Array Shape
-Images are stored with shape `[height, width, bands]` to match VIPS' memory layout:
+Regular Zarr images are stored with shape `[height, width, bands]` to match VIPS' memory layout:
 - Single-band: `[H, W, 1]`
 - RGB: `[H, W, 3]`
 - RGBA: `[H, W, 4]`
 
 ### OME-Zarr Metadata Structure
-When `ome_zarr=true`, the output conforms to OME-Zarr v0.5:
+When `ome_zarr=true`, the output conforms to OME-Zarr v0.6. Multiband images use channel-first arrays, while single-band images omit the channel axis:
+
+- RGB/RGBA: `[bands, height, width]`
+- Grayscale: `[height, width]`
+- Optional time and depth axes precede the channel and spatial axes
 
 ```json
 {
@@ -113,20 +117,24 @@ When `ome_zarr=true`, the output conforms to OME-Zarr v0.5:
   "node_type": "group",
   "attributes": {
     "ome": {
-      "version": "0.5",
+      "version": "0.6",
       "multiscales": [{
-        "version": "0.5",
         "name": "libvips-zarr",
-        "axes": [
-          {"name": "c", "type": "channel"},  // Only if bands > 1
-          {"name": "y", "type": "space", "unit": "micrometer"},
-          {"name": "x", "type": "space", "unit": "micrometer"}
-        ],
+        "coordinateSystems": [{
+          "name": "intrinsic",
+          "axes": [
+            {"name": "c", "type": "channel"},
+            {"name": "y", "type": "space", "unit": "micrometer"},
+            {"name": "x", "type": "space", "unit": "micrometer"}
+          ]
+        }],
         "datasets": [{
           "path": "0",
           "coordinateTransformations": [{
             "type": "scale",
-            "scale": [1.0, 1.0, 1.0]  // [c, y, x] or [y, x]
+            "scale": [1.0, 1.0, 1.0],
+            "input": {"path": "0"},
+            "output": {"name": "intrinsic"}
           }]
         }]
       }]
@@ -203,7 +211,7 @@ The Rust library is built as part of the Meson build:
 3. **No chunk cache**: Future optimization opportunity
 4. **Gzip only**: No alternative codecs (e.g., blosc, zstd)
 5. **No metadata**: Custom VIPS metadata not preserved
-6. **Single resolution**: OME-Zarr output only includes one resolution level
+6. **Pyramids**: OME-Zarr can include generated multiscale levels with `pyramid=true`
 
 ## Future Enhancements
 
@@ -214,7 +222,6 @@ The Rust library is built as part of the Meson build:
 - [ ] Read support (zarrload)
 - [ ] Support for Zarr v2 format
 - [ ] Parallel chunk writing
-- [ ] Multi-resolution pyramids for OME-Zarr
 - [ ] Labels support for OME-Zarr segmentation data
 
 ## Files Modified/Added
@@ -236,7 +243,7 @@ The Rust library is built as part of the Meson build:
 ## References
 
 - Zarr v3 Specification: https://zarr-specs.readthedocs.io/en/latest/v3/core/v3.0.html
-- OME-Zarr Specification v0.5: https://ngff.openmicroscopy.org/0.5/
+- OME-Zarr Specification v0.6: https://ngff.openmicroscopy.org/specifications/0.6/
 - zarrs Rust library: https://github.com/zarrs/zarrs
 - libvips: https://www.libvips.org/
 

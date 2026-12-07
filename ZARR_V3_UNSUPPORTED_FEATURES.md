@@ -224,15 +224,12 @@ This document lists all features from the [Zarr v3.1 Core Specification](https:/
 - ❌ Configurable shard index location (currently "end" only)
 
 ### OME-NGFF Features - Supported
-- ✅ Basic OME-NGFF v0.5 metadata structure
-- ✅ `multiscales` with single resolution
-- ✅ Axes definitions (c, y, x)
-- ✅ Coordinate transformations (scale)
+- ✅ Basic OME-NGFF v0.6 metadata structure
+- ✅ `multiscales` with single or multiple resolutions
+- ✅ Axis definitions in time, channel, spatial order
+- ✅ Scale and scale-plus-translation coordinate transformations
 
 ### OME-NGFF Features - Not Supported
-- ❌ Multi-resolution pyramids (only single resolution)
-- ❌ Multiple datasets in multiscales
-- ❌ Translation transformations
 - ❌ Complex coordinate systems
 - ❌ 5D data (t, z dimensions)
 - ❌ Custom axes types

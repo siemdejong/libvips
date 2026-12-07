@@ -31,6 +31,47 @@ struct ZarrWriteContext {
     path: String,
 }
 
+fn data_type_size(data_type_code: i32) -> Result<usize, Box<dyn std::error::Error>> {
+    match data_type_code {
+        0 | 5 => Ok(1),
+        1 | 6 => Ok(2),
+        2 | 3 | 7 => Ok(4),
+        4 | 8 | 9 | 10 => Ok(8),
+        11 => Ok(16),
+        _ => Err("Unsupported data type".into()),
+    }
+}
+
+fn interleaved_to_planar(
+    data: &[u8],
+    width: u64,
+    height: u64,
+    bands: u64,
+    element_size: usize,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let pixels = usize::try_from(width.checked_mul(height).ok_or("Image size overflow")?)?;
+    let bands = usize::try_from(bands)?;
+    let expected_len = pixels
+        .checked_mul(bands)
+        .and_then(|samples| samples.checked_mul(element_size))
+        .ok_or("Image byte size overflow")?;
+    if data.len() != expected_len {
+        return Err("Unexpected image data length".into());
+    }
+
+    let mut planar = vec![0; expected_len];
+    for pixel in 0..pixels {
+        for band in 0..bands {
+            let source = (pixel * bands + band) * element_size;
+            let destination = (band * pixels + pixel) * element_size;
+            planar[destination..destination + element_size]
+                .copy_from_slice(&data[source..source + element_size]);
+        }
+    }
+
+    Ok(planar)
+}
+
 /// Parse a dimension order string (e.g., "cyx", "yxc", "tzyxc") and convert to transpose indices
 /// 
 /// # Arguments
@@ -313,8 +354,18 @@ fn write_zarr_array(
     // Create filesystem store
     let store = Arc::new(FilesystemStore::new(Path::new(path))?);
     
-    // Array shape: [height, width, bands] for interleaved data
-    let array_shape = vec![height, width, bands];
+    // OME-Zarr dimensions follow the NGFF axis order; ordinary Zarr keeps
+    // libvips' interleaved [y, x, band] representation.
+    let array_shape = if ome_zarr {
+        let mut shape = Vec::new();
+        if bands > 1 {
+            shape.push(bands);
+        }
+        shape.extend([height, width]);
+        shape
+    } else {
+        vec![height, width, bands]
+    };
     
     // Determine chunk shape and outer chunk shape (for sharding)
     // If chunk_shape is not provided, default to full image size
@@ -339,7 +390,26 @@ fn write_zarr_array(
         inner_chunk_dims
     };
     
-    let outer_chunk_shape = vec![outer_chunk_dims.0, outer_chunk_dims.1, outer_chunk_dims.2];
+    let inner_chunk_shape_vec = if ome_zarr {
+        let mut shape = Vec::new();
+        if bands > 1 {
+            shape.push(inner_chunk_dims.2);
+        }
+        shape.extend([inner_chunk_dims.0, inner_chunk_dims.1]);
+        shape
+    } else {
+        vec![inner_chunk_dims.0, inner_chunk_dims.1, inner_chunk_dims.2]
+    };
+    let outer_chunk_shape = if ome_zarr {
+        let mut shape = Vec::new();
+        if bands > 1 {
+            shape.push(outer_chunk_dims.2);
+        }
+        shape.extend([outer_chunk_dims.0, outer_chunk_dims.1]);
+        shape
+    } else {
+        vec![outer_chunk_dims.0, outer_chunk_dims.1, outer_chunk_dims.2]
+    };
     
     // Create array builder
     // API: ArrayBuilder::new(shape, chunk_grid_metadata, data_type, fill_value)
@@ -495,7 +565,8 @@ fn write_zarr_array(
         use zarrs::array::codec::ShardingCodecBuilder;
         
         // Inner chunk shape within each shard
-        let inner_chunk_shape: ChunkShape = vec![inner_chunk_dims.0, inner_chunk_dims.1, inner_chunk_dims.2]
+        let inner_chunk_shape: ChunkShape = inner_chunk_shape_vec
+            .clone()
             .try_into()
             .map_err(|e| format!("Invalid inner chunk shape: {:?}", e))?;
         
@@ -513,6 +584,14 @@ fn write_zarr_array(
             data_type.clone(),
             fill_value,
         );
+        if ome_zarr {
+            let mut dimension_names = Vec::new();
+            if bands > 1 {
+                dimension_names.push("c");
+            }
+            dimension_names.extend(["y", "x"]);
+            builder.dimension_names(Some(dimension_names));
+        }
         
         if let Some(tc) = transpose_codec.clone() {
             builder.array_to_array_codecs(vec![tc]);
@@ -532,6 +611,14 @@ fn write_zarr_array(
             data_type.clone(),
             fill_value,
         );
+        if ome_zarr {
+            let mut dimension_names = Vec::new();
+            if bands > 1 {
+                dimension_names.push("c");
+            }
+            dimension_names.extend(["y", "x"]);
+            builder.dimension_names(Some(dimension_names));
+        }
         
         if let Some(tc) = transpose_codec {
             builder.array_to_array_codecs(vec![tc]);
@@ -566,8 +653,21 @@ fn write_zarr_array(
     // Create subset covering the entire array
     let subset = ArraySubset::new_with_shape(array_shape.clone());
     
-    // Write the raw bytes directly
-    // store_array_subset expects bytes in native order
+    // OME-Zarr stores channels before spatial axes, so convert libvips' packed
+    // interleaved pixels into channel planes.
+    let planar_data;
+    let data = if ome_zarr && bands > 1 {
+        planar_data = interleaved_to_planar(
+            data,
+            width,
+            height,
+            bands,
+            data_type_size(data_type_code)?,
+        )?;
+        planar_data.as_slice()
+    } else {
+        data
+    };
     array.store_array_subset(&subset, data)?;
     
     // Explicitly drop the array to ensure all writes are flushed
@@ -577,7 +677,7 @@ fn write_zarr_array(
     if ome_zarr {
         // For the simple write function, we don't support multi-dimensional data
         // Set depth and time to 1 (single slice, single timepoint)
-        write_ome_zarr_metadata(path, width, height, bands, 1, 1, data_type_code)?;
+        write_ome_zarr_metadata(path, width, height, bands, 0, 0, data_type_code)?;
     }
     
     Ok(())
@@ -608,7 +708,7 @@ fn write_ome_zarr_metadata(
         if let Some(attrs) = obj.get_mut("attributes") {
             if let Some(attrs_obj) = attrs.as_object_mut() {
                 attrs_obj.insert("ome".to_string(), json!({
-                    "version": "0.5",
+                    "version": "0.6",
                     "multiscales": ome_metadata["multiscales"]
                 }));
             }
@@ -616,7 +716,7 @@ fn write_ome_zarr_metadata(
             // If no attributes exist, create them
             obj.insert("attributes".to_string(), json!({
                 "ome": {
-                    "version": "0.5",
+                    "version": "0.6",
                     "multiscales": ome_metadata["multiscales"]
                 }
             }));
@@ -660,7 +760,7 @@ fn write_ome_zarr_pyramid_metadata(
             if let Some(attrs) = obj.get_mut("attributes") {
                 if let Some(attrs_obj) = attrs.as_object_mut() {
                     attrs_obj.insert("ome".to_string(), json!({
-                        "version": "0.5",
+                        "version": "0.6",
                         "multiscales": ome_metadata["multiscales"]
                     }));
                 }
@@ -668,7 +768,7 @@ fn write_ome_zarr_pyramid_metadata(
                 // If no attributes exist, create them
                 obj.insert("attributes".to_string(), json!({
                     "ome": {
-                        "version": "0.5",
+                        "version": "0.6",
                         "multiscales": ome_metadata["multiscales"]
                     }
                 }));
@@ -683,7 +783,7 @@ fn write_ome_zarr_pyramid_metadata(
             "node_type": "group",
             "attributes": {
                 "ome": {
-                    "version": "0.5",
+                    "version": "0.6",
                     "multiscales": ome_metadata["multiscales"]
                 }
             }
@@ -935,35 +1035,66 @@ fn init_zarr_array(
     // Create filesystem store
     let store = Arc::new(FilesystemStore::new(Path::new(path))?);
     
-    // Array shape: depends on whether we have time/depth dimensions
-    // - If both time and depth are 0: 3D array [height, width, bands]
-    // - If one or both are set: 5D array [time, depth, height, width, bands]
-    let (array_shape, use_5d) = if time > 0 || depth > 0 {
-        let time_dim = if time > 0 { time } else { 1 };
-        let depth_dim = if depth > 0 { depth } else { 1 };
-        (vec![time_dim, depth_dim, height, width, bands], true)
-    } else {
-        (vec![height, width, bands], false)
-    };
-    
-    // Determine chunk shape based on dimensionality
-    let (inner_chunk_shape_vec, outer_chunk_shape_vec) = if use_5d {
-        // 5D: chunk per time/depth slice (1×1) to allow streaming writes
-        let inner_chunk_dims = chunk_shape.unwrap_or((height, width, bands));
-        let inner_5d = vec![1, 1, inner_chunk_dims.0, inner_chunk_dims.1, inner_chunk_dims.2];
-        
-        let outer_chunk_dims = shard_shape.unwrap_or(inner_chunk_dims);
-        let outer_5d = vec![1, 1, outer_chunk_dims.0, outer_chunk_dims.1, outer_chunk_dims.2];
-        (inner_5d, outer_5d)
-    } else {
-        // 3D: standard chunking
-        let inner_chunk_dims = chunk_shape.unwrap_or((height, width, bands));
-        let inner_3d = vec![inner_chunk_dims.0, inner_chunk_dims.1, inner_chunk_dims.2];
-        
-        let outer_chunk_dims = shard_shape.unwrap_or(inner_chunk_dims);
-        let outer_3d = vec![outer_chunk_dims.0, outer_chunk_dims.1, outer_chunk_dims.2];
-        (inner_3d, outer_3d)
-    };
+    let (array_shape, dimension_names, inner_chunk_shape_vec, outer_chunk_shape_vec) =
+        if ome_zarr {
+            let mut shape = Vec::new();
+            let mut names = Vec::new();
+            let mut inner_chunks = Vec::new();
+            let mut outer_chunks = Vec::new();
+            let inner = chunk_shape.unwrap_or((height, width, bands));
+            let outer = shard_shape.unwrap_or(inner);
+
+            if time > 0 {
+                shape.push(time);
+                names.push("t");
+                inner_chunks.push(1);
+                outer_chunks.push(1);
+            }
+            if bands > 1 {
+                shape.push(bands);
+                names.push("c");
+                inner_chunks.push(inner.2);
+                outer_chunks.push(outer.2);
+            }
+            if depth > 0 {
+                shape.push(depth);
+                names.push("z");
+                inner_chunks.push(1);
+                outer_chunks.push(1);
+            }
+            shape.extend([height, width]);
+            names.extend(["y", "x"]);
+            inner_chunks.extend([inner.0, inner.1]);
+            outer_chunks.extend([outer.0, outer.1]);
+
+            (shape, names, inner_chunks, outer_chunks)
+        } else {
+            let use_5d = time > 0 || depth > 0;
+            let (shape, names) = if use_5d {
+                let time_dim = if time > 0 { time } else { 1 };
+                let depth_dim = if depth > 0 { depth } else { 1 };
+                (
+                    vec![time_dim, depth_dim, height, width, bands],
+                    vec!["t", "z", "y", "x", "c"],
+                )
+            } else {
+                (vec![height, width, bands], vec!["y", "x", "c"])
+            };
+            let inner = chunk_shape.unwrap_or((height, width, bands));
+            let outer = shard_shape.unwrap_or(inner);
+            let (inner_chunks, outer_chunks) = if use_5d {
+                (
+                    vec![1, 1, inner.0, inner.1, inner.2],
+                    vec![1, 1, outer.0, outer.1, outer.2],
+                )
+            } else {
+                (
+                    vec![inner.0, inner.1, inner.2],
+                    vec![outer.0, outer.1, outer.2],
+                )
+            };
+            (shape, names, inner_chunks, outer_chunks)
+        };
     
     // Fill value
     let fill_value = match data_type_code {
@@ -1063,12 +1194,6 @@ fn init_zarr_array(
     };
     
     // Build array with optional sharding
-    let dimension_names: Vec<&str> = if use_5d {
-        vec!["t", "z", "y", "x", "c"]
-    } else {
-        vec!["y", "x", "c"]
-    };
-    
     // Create transpose codec if requested
     // Transpose must match the array dimensionality
     let transpose_codec: Option<Arc<dyn zarrs::array::codec::ArrayToArrayCodecTraits>> = 
@@ -1188,8 +1313,21 @@ fn write_region(
     height: u64,
     data: &[u8],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Determine if we're using 5D or 3D based on depth/time
-    let subset = if ctx.depth > 0 || ctx.time > 0 {
+    let subset = if ctx.ome_zarr {
+        let mut ranges = Vec::new();
+        if ctx.time > 0 {
+            ranges.push(0..1);
+        }
+        if ctx.bands > 1 {
+            ranges.push(0..ctx.bands);
+        }
+        if ctx.depth > 0 {
+            ranges.push(0..1);
+        }
+        ranges.push(y..(y + height));
+        ranges.push(x..(x + width));
+        ArraySubset::new_with_ranges(&ranges)
+    } else if ctx.depth > 0 || ctx.time > 0 {
         // 5D case: [t, z, y, x, c]
         // Write to t=0, z=0 (first time point, first z-slice)
         ArraySubset::new_with_ranges(&[
@@ -1208,7 +1346,20 @@ fn write_region(
         ])
     };
     
-    // Write the data
+    let planar_data;
+    let data = if ctx.ome_zarr && ctx.bands > 1 {
+        planar_data = interleaved_to_planar(
+            data,
+            width,
+            height,
+            ctx.bands,
+            data_type_size(ctx.data_type_code)?,
+        )?;
+        planar_data.as_slice()
+    } else {
+        data
+    };
+
     ctx.array.store_array_subset(&subset, data)?;
     
     Ok(())
@@ -1409,4 +1560,135 @@ fn read_zarr_region(
     buffer[..bytes.len()].copy_from_slice(&bytes);
     
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn streaming_ome_arrays_follow_ngff_axis_order() {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "libvips-zarr-ngff06-{}-{}",
+            std::process::id(),
+            timestamp
+        ));
+        let path_str = path.to_str().unwrap();
+        let data = [1, 2, 3, 4, 5, 6];
+
+        let mut context = init_zarr_array(
+            path_str, 2, 1, 3, 0, 0, 0, true, None, None, 0, 5, 3, 5, 1, 0, 0, 0,
+            None,
+        )
+        .unwrap();
+        write_region(&mut context, 0, 0, 2, 1, &data).unwrap();
+        finalize_zarr_array(context).unwrap();
+
+        let root_metadata: Value =
+            serde_json::from_str(&fs::read_to_string(path.join("zarr.json")).unwrap()).unwrap();
+        assert_eq!(root_metadata["attributes"]["ome"]["version"], "0.6");
+
+        let store = Arc::new(FilesystemStore::new(&path).unwrap());
+        let array = Array::open(store, "/0").unwrap();
+        assert_eq!(array.shape(), [3, 1, 2]);
+        let subset = ArraySubset::new_with_shape(array.shape().to_vec());
+        let planar_data = array
+            .retrieve_array_subset(&subset)
+            .unwrap()
+            .into_fixed()
+            .unwrap();
+        assert_eq!(
+            planar_data.as_ref(),
+            &[1, 4, 2, 5, 3, 6]
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn single_band_ome_array_omits_channel_dimension() {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "libvips-zarr-ngff06-gray-{}-{}",
+            std::process::id(),
+            timestamp
+        ));
+        let path_str = path.to_str().unwrap();
+
+        let mut context = init_zarr_array(
+            path_str, 2, 1, 1, 0, 0, 0, true, None, None, 0, 5, 3, 5, 1, 0, 0, 0,
+            None,
+        )
+        .unwrap();
+        write_region(&mut context, 0, 0, 2, 1, &[7, 9]).unwrap();
+        finalize_zarr_array(context).unwrap();
+
+        let store = Arc::new(FilesystemStore::new(&path).unwrap());
+        let array = Array::open(store, "/0").unwrap();
+        assert_eq!(array.shape(), [1, 2]);
+        let root_metadata: Value =
+            serde_json::from_str(&fs::read_to_string(path.join("zarr.json")).unwrap()).unwrap();
+        let axes = &root_metadata["attributes"]["ome"]["multiscales"][0]["coordinateSystems"]
+            [0]["axes"];
+        assert_eq!(axes.as_array().unwrap().len(), 2);
+
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn direct_ome_write_stores_channel_first_data() {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "libvips-zarr-ngff06-direct-{}-{}",
+            std::process::id(),
+            timestamp
+        ));
+        let data = [1, 2, 3, 4, 5, 6];
+
+        write_zarr_array(
+            path.to_str().unwrap(),
+            2,
+            1,
+            3,
+            0,
+            &data,
+            true,
+            None,
+            None,
+            0,
+            5,
+            3,
+            5,
+            1,
+            0,
+            0,
+            0,
+            None,
+        )
+        .unwrap();
+
+        let store = Arc::new(FilesystemStore::new(&path).unwrap());
+        let array = Array::open(store, "/0").unwrap();
+        assert_eq!(array.shape(), [3, 1, 2]);
+        let subset = ArraySubset::new_with_shape(array.shape().to_vec());
+        let planar_data = array
+            .retrieve_array_subset(&subset)
+            .unwrap()
+            .into_fixed()
+            .unwrap();
+        assert_eq!(planar_data.as_ref(), &[1, 4, 2, 5, 3, 6]);
+
+        fs::remove_dir_all(path).unwrap();
+    }
 }

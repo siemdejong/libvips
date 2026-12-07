@@ -1,32 +1,12 @@
-/// OME-Zarr metadata generation
-/// 
-/// This module implements the OME-Zarr (Open Microscopy Environment - Next Generation File Format)
-/// v0.5 specification for Zarr metadata.
-/// 
-/// Spec: https://ngff.openmicroscopy.org/0.5/
-
+/// OME-Zarr metadata generation for the 0.6 specification.
+///
+/// Spec: https://ngff.openmicroscopy.org/specifications/0.6/
 use serde_json::{json, Value};
 use std::error::Error;
 
-/// Generate OME-Zarr compliant axes metadata
-/// 
-/// For 5D OME-Zarr data, we generate axes in order: [t, z, y, x, c]
-/// For 3D data without t/z, we generate: [y, x, c]
-/// - "t" for time axis (if time > 0)
-/// - "z" for depth axis (if depth > 0)
-/// - "y", "x" for spatial axes (always present)
-/// - "c" for channel axis (always present per OME-NGFF spec)
-///
-/// According to OME-Zarr spec:
-/// - Spatial axes should use type "space"
-/// - Channel axis should use type "channel"
-/// - Time axis should use type "time"
-/// - Axes must be ordered: time, channel/space (in practice: t, z, y, x, c)
-/// - Channel axis should always be present for consistency
-fn generate_axes(_width: u64, _height: u64, _bands: u64, depth: u64, time: u64) -> Vec<Value> {
+fn generate_axes(bands: u64, depth: u64, time: u64) -> Vec<Value> {
     let mut axes = Vec::new();
-    
-    // Add time axis if specified (time > 0)
+
     if time > 0 {
         axes.push(json!({
             "name": "t",
@@ -34,8 +14,14 @@ fn generate_axes(_width: u64, _height: u64, _bands: u64, depth: u64, time: u64) 
             "unit": "millisecond"
         }));
     }
-    
-    // Add depth (z) axis if specified (depth > 0)
+
+    if bands > 1 {
+        axes.push(json!({
+            "name": "c",
+            "type": "channel"
+        }));
+    }
+
     if depth > 0 {
         axes.push(json!({
             "name": "z",
@@ -43,149 +29,108 @@ fn generate_axes(_width: u64, _height: u64, _bands: u64, depth: u64, time: u64) 
             "unit": "micrometer"
         }));
     }
-    
-    // Add spatial axes (y, x order for images) - always present
+
     axes.push(json!({
         "name": "y",
         "type": "space",
         "unit": "micrometer"
     }));
-    
     axes.push(json!({
-        "name": "x", 
+        "name": "x",
         "type": "space",
         "unit": "micrometer"
     }));
-    
-    // Add channel axis - always present per OME-NGFF spec
-    axes.push(json!({
-        "name": "c",
-        "type": "channel"
-    }));
-    
+
     axes
 }
 
-/// Generate coordinate transformations for a dataset
-///
-/// Returns a scale transformation. For images without physical pixel size,
-/// we default to 1.0 (identity scale). Scale order matches axes order: [t, z, y, x, c]
-/// Channel scale is always included per OME-NGFF spec
-fn generate_coordinate_transformations(_bands: u64, depth: u64, time: u64) -> Vec<Value> {
-    let mut scale = Vec::new();
-    
-    // Scale for time axis (if present) - always 1.0
-    if time > 0 {
-        scale.push(1.0);
-    }
-    
-    // Scale for depth axis (if present) - default to 1.0 micrometer
-    if depth > 0 {
-        scale.push(1.0);
-    }
-    
-    // Scale for spatial axes (y, x) - default to 1.0 micrometer - always present
-    scale.push(1.0);
-    scale.push(1.0);
-    
-    // Scale for channel axis - always 1.0, always present
-    scale.push(1.0);
-    
-    vec![json!({
-        "type": "scale",
-        "scale": scale
-    })]
-}
-
-/// Generate coordinate transformations for a pyramid level
-///
-/// Each pyramid level is downsampled by 2^level from the base resolution.
-/// Level 0 has scale 1.0, level 1 has scale 2.0, level 2 has scale 4.0, etc.
-/// Only spatial dimensions (y, x) are scaled; time, depth, and channels remain at 1.0
-/// Channel scale is always included per OME-NGFF spec
-fn generate_pyramid_coordinate_transformations(_bands: u64, depth: u64, time: u64, level: u32) -> Vec<Value> {
-    let mut scale = Vec::new();
-    
-    // Scale for time axis (if present) - always 1.0
-    if time > 0 {
-        scale.push(1.0);
-    }
-    
-    // Scale for depth axis (if present) - always 1.0 (no downsampling in z)
-    if depth > 0 {
-        scale.push(1.0);
-    }
-    
-    // Scale for spatial axes (y, x) - 2^level
+fn generate_pyramid_scale(bands: u64, depth: u64, time: u64, level: u32) -> Vec<f64> {
     let level_scale = 2.0_f64.powi(level as i32);
+    let mut scale = Vec::new();
+
+    if time > 0 {
+        scale.push(1.0);
+    }
+    if bands > 1 {
+        scale.push(1.0);
+    }
+    if depth > 0 {
+        scale.push(1.0);
+    }
     scale.push(level_scale);
     scale.push(level_scale);
-    
-    // Scale for channel axis - always 1.0, always present
-    scale.push(1.0);
-    
-    vec![json!({
-        "type": "scale",
-        "scale": scale
-    })]
+
+    scale
 }
 
-/// Generate the complete OME-Zarr metadata structure
-///
-/// This creates the group-level metadata that must be stored in zarr.json
-/// at the root of the Zarr group.
+fn validate_data_type(data_type_code: i32) -> Result<(), Box<dyn Error>> {
+    match data_type_code {
+        0..=11 => Ok(()),
+        _ => Err("Unsupported data type".into()),
+    }
+}
+
+fn generate_dataset(path: String, bands: u64, depth: u64, time: u64, level: u32) -> Value {
+    let scale = generate_pyramid_scale(bands, depth, time, level);
+    let input = json!({ "path": path });
+    let output = json!({ "name": "intrinsic" });
+    let transformation = if level == 0 {
+        json!({
+            "type": "scale",
+            "scale": scale,
+            "input": input,
+            "output": output
+        })
+    } else {
+        let spatial_translation = (scale[scale.len() - 1] - 1.0) / 2.0;
+        let mut translation = vec![0.0; scale.len()];
+        let last = translation.len();
+        translation[last - 2] = spatial_translation;
+        translation[last - 1] = spatial_translation;
+
+        json!({
+            "type": "sequence",
+            "input": input,
+            "output": output,
+            "transformations": [
+                {
+                    "type": "scale",
+                    "scale": scale
+                },
+                {
+                    "type": "translation",
+                    "translation": translation
+                }
+            ]
+        })
+    };
+
+    json!({
+        "path": path,
+        "coordinateTransformations": [transformation]
+    })
+}
+
+/// Generate OME-Zarr metadata for a single-resolution array.
 pub fn generate_ome_zarr_metadata(
-    width: u64,
-    height: u64,
+    _width: u64,
+    _height: u64,
     bands: u64,
     depth: u64,
     time: u64,
     data_type_code: i32,
 ) -> Result<Value, Box<dyn Error>> {
-    let axes = generate_axes(width, height, bands, depth, time);
-    let coord_transforms = generate_coordinate_transformations(bands, depth, time);
-    
-    // Build the dataset shape to match axes order: [t?, z?, y, x, c]
-    // Note: This is for documentation; actual shape is in the array metadata
-    let mut shape = Vec::new();
-    if time > 0 {
-        shape.push(time);
-    }
-    if depth > 0 {
-        shape.push(depth);
-    }
-    shape.push(height);
-    shape.push(width);
-    // Channel dimension is always included to match axes
-    shape.push(bands);
-    
-    // Get data type string for zarr (for future use)
-    let _data_type_str = match data_type_code {
-        0 => "uint8",
-        1 => "uint16",
-        2 => "uint32",
-        3 => "float32",
-        4 => "float64",
-        5 => "int8",
-        6 => "int16",
-        7 => "int32",
-        8 => "uint64",
-        9 => "int64",
-        10 => "complex64",
-        11 => "complex128",
-        _ => return Err("Unsupported data type".into()),
-    };
-    
-    // Create the multiscales metadata according to OME-Zarr 0.5 spec
+    validate_data_type(data_type_code)?;
+
+    let dataset = generate_dataset("0".to_string(), bands, depth, time, 0);
     let metadata = json!({
         "multiscales": [{
-            "version": "0.5",
             "name": "libvips-zarr",
-            "axes": axes,
-            "datasets": [{
-                "path": "0",
-                "coordinateTransformations": coord_transforms
+            "coordinateSystems": [{
+                "name": "intrinsic",
+                "axes": generate_axes(bands, depth, time)
             }],
+            "datasets": [dataset],
             "type": "none",
             "metadata": {
                 "description": "Created by libvips zarrsave",
@@ -193,24 +138,15 @@ pub fn generate_ome_zarr_metadata(
             }
         }]
     });
-    
+
     Ok(metadata)
 }
 
-/// Generate OME-Zarr pyramid metadata for multiple resolution levels
-///
-/// This creates the group-level metadata for a pyramid with multiple resolution levels.
-/// Each level is downsampled by 2x from the previous level.
-///
-/// Parameters:
-/// - num_levels: Number of pyramid levels (1 = no pyramid, 2+ = pyramid)
-/// - width, height, bands: Dimensions of the full-resolution level (level 0)
-/// - depth, time: Z-slices and time points
-/// - data_type_code: Data type code for the array
+/// Generate OME-Zarr metadata for a pyramid with multiple resolution levels.
 pub fn generate_ome_zarr_pyramid_metadata(
     num_levels: u32,
-    width: u64,
-    height: u64,
+    _width: u64,
+    _height: u64,
     bands: u64,
     depth: u64,
     time: u64,
@@ -219,59 +155,122 @@ pub fn generate_ome_zarr_pyramid_metadata(
     if num_levels == 0 {
         return Err("num_levels must be at least 1".into());
     }
-    
-    let axes = generate_axes(width, height, bands, depth, time);
-    
-    // Build datasets array for all pyramid levels
-    let mut datasets = Vec::new();
-    for level in 0..num_levels {
-        let coord_transforms = generate_pyramid_coordinate_transformations(bands, depth, time, level);
-        datasets.push(json!({
-            "path": level.to_string(),
-            "coordinateTransformations": coord_transforms
-        }));
-    }
-    
-    // Get data type string for zarr (for future use)
-    let _data_type_str = match data_type_code {
-        0 => "uint8",
-        1 => "uint16",
-        2 => "uint32",
-        3 => "float32",
-        4 => "float64",
-        5 => "int8",
-        6 => "int16",
-        7 => "int32",
-        8 => "uint64",
-        9 => "int64",
-        10 => "complex64",
-        11 => "complex128",
-        _ => return Err("Unsupported data type".into()),
-    };
-    
-    // Create the multiscales metadata according to OME-Zarr 0.5 spec
+    validate_data_type(data_type_code)?;
+
+    let datasets: Vec<Value> = (0..num_levels)
+        .map(|level| {
+            let path = level.to_string();
+            generate_dataset(path, bands, depth, time, level)
+        })
+        .collect();
+
     let metadata = json!({
         "multiscales": [{
-            "version": "0.5",
             "name": "libvips-zarr",
-            "axes": axes,
+            "coordinateSystems": [{
+                "name": "intrinsic",
+                "axes": generate_axes(bands, depth, time)
+            }],
             "datasets": datasets,
-            "type": if num_levels > 1 { "gaussian" } else { "none" },
+            "type": if num_levels > 1 { "box" } else { "none" },
             "metadata": {
-                "description": if num_levels > 1 { 
-                    "Created by libvips zarrsave with pyramid" 
-                } else { 
-                    "Created by libvips zarrsave" 
+                "description": if num_levels > 1 {
+                    "Created by libvips zarrsave with pyramid"
+                } else {
+                    "Created by libvips zarrsave"
                 },
-                "method": if num_levels > 1 { 
-                    "shrink by factor 2" 
-                } else { 
-                    "single resolution" 
+                "method": if num_levels > 1 {
+                    "shrink by factor 2"
+                } else {
+                    "single resolution"
                 }
             }
         }]
     });
-    
+
     Ok(metadata)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_resolution_metadata_uses_ngff_06_axes_and_transform() {
+        let metadata = generate_ome_zarr_metadata(20, 10, 3, 0, 0, 0).unwrap();
+        let multiscale = &metadata["multiscales"][0];
+
+        assert!(multiscale.get("version").is_none());
+        assert_eq!(
+            multiscale["coordinateSystems"][0]["axes"],
+            json!([
+                {"name": "c", "type": "channel"},
+                {"name": "y", "type": "space", "unit": "micrometer"},
+                {"name": "x", "type": "space", "unit": "micrometer"}
+            ])
+        );
+        assert_eq!(
+            multiscale["datasets"][0]["coordinateTransformations"][0],
+            json!({
+                "type": "scale",
+                "scale": [1.0, 1.0, 1.0],
+                "input": {"path": "0"},
+                "output": {"name": "intrinsic"}
+            })
+        );
+    }
+
+    #[test]
+    fn grayscale_metadata_omits_channel_axis() {
+        let metadata = generate_ome_zarr_metadata(20, 10, 1, 0, 0, 0).unwrap();
+        let axes = &metadata["multiscales"][0]["coordinateSystems"][0]["axes"];
+
+        assert_eq!(axes.as_array().unwrap().len(), 2);
+        assert_eq!(axes[0]["name"], "y");
+        assert_eq!(axes[1]["name"], "x");
+    }
+
+    #[test]
+    fn five_dimensional_metadata_orders_axes_as_time_channel_space() {
+        let metadata = generate_ome_zarr_metadata(20, 10, 3, 5, 2, 0).unwrap();
+        let axes = &metadata["multiscales"][0]["coordinateSystems"][0]["axes"];
+
+        assert_eq!(
+            axes.as_array()
+                .unwrap()
+                .iter()
+                .map(|axis| axis["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["t", "c", "z", "y", "x"]
+        );
+    }
+
+    #[test]
+    fn pyramid_metadata_aligns_downsampled_levels() {
+        let metadata = generate_ome_zarr_pyramid_metadata(2, 20, 10, 3, 0, 0, 0).unwrap();
+        let multiscale = &metadata["multiscales"][0];
+        let datasets = multiscale["datasets"].as_array().unwrap();
+
+        assert_eq!(multiscale["type"], "box");
+        assert_eq!(datasets[1]["path"], "1");
+        assert_eq!(
+            datasets[1]["coordinateTransformations"][0]["transformations"][0]["scale"],
+            json!([1.0, 2.0, 2.0])
+        );
+        assert_eq!(
+            datasets[1]["coordinateTransformations"][0]["input"]["path"],
+            "1"
+        );
+        assert_eq!(
+            datasets[1]["coordinateTransformations"][0]["output"]["name"],
+            "intrinsic"
+        );
+        assert_eq!(
+            datasets[1]["coordinateTransformations"][0]["transformations"][1],
+            json!({
+                "type": "translation",
+                "translation": [0.0, 0.5, 0.5]
+            })
+        );
+    }
+}

@@ -615,9 +615,9 @@ vips_foreign_save_zarr_init(VipsForeignSaveZarr *zarr)
  *
  * If @ome_zarr is TRUE, the output will conform to the OME-Zarr
  * (Open Microscopy Environment - Next Generation File Format) 
- * specification v0.5, with proper multiscales metadata, axes 
- * definitions, and coordinate transformations. The array will be
- * stored in a '0' subdirectory with group-level metadata.
+ * specification v0.6, with coordinate systems and transformations.
+ * OME arrays are channel-first (or 2D for a single band) and stored
+ * in a '0' subdirectory with group-level metadata.
  *
  * See also: vips_image_write_to_file().
  *

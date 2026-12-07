@@ -182,7 +182,7 @@ chunk_height=256,chunk_width=256,chunk_bands=3,shard_height=1024,shard_width=102
 ### OME-Zarr Mode
 - Chunking and sharding work seamlessly with OME-Zarr metadata
 - Array stored in `/0/` subdirectory
-- Group metadata includes OME-Zarr v0.5 specification
+- Group metadata includes OME-Zarr v0.6 metadata
 - All chunking/sharding features available
 
 ## Testing
